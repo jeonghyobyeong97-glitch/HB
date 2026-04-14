@@ -26,11 +26,21 @@ CONFIG = {
     "실행간격(초)"   : 300,
 }
 
-# 결과 컬럼 (OK / NG)
+# 결과 컬럼 (OK / NG)  ※ 포트는 A/B 값이므로 별도 처리
 RESULT_COLS = ['합격여부', 'Bracket품번매칭여부', '체결결과']
+SPECIAL_MODELS = ['SP3k', 'JG1']   # 토크/앵글 평균 별도 산출 차종
 DATE_COL    = '날짜'
 TIME_COL    = '시간'
 MODEL_COL   = '차종'
+Port_COL    = '포트'
+Torque1_COL = '토크1'
+Torque2_COL = '토크2'
+Torque3_COL = '토크3'
+Torque4_COL = '토크4'
+Angle1_COL  = '앵글1'
+Angle2_COL  = '앵글2'
+Angle3_COL  = '앵글3'
+Angle4_COL  = '앵글4'
 # ──────────────────────────────────────────
 
 
@@ -55,7 +65,7 @@ def get_today_csv(folder):
 
 
 def read_today_data(file_list):
-    """CSV 읽기 + 오늘 날짜 행만 필터 + 합치기"""
+    """CSV 읽기 + 합치기 (날짜 필터 없이 파일 내 전체 데이터 그대로 사용)"""
     if not file_list:
         return pd.DataFrame()
 
@@ -78,56 +88,91 @@ def read_today_data(file_list):
 
     merged = pd.concat(df_list, ignore_index=True)
 
-    # 날짜 컬럼 필터 (파일에 기록된 형식: MM/DD)
+    # ① 헤더 중복 행 제거 (여러 CSV 합칠 때 헤더행이 데이터로 섞이는 경우)
+    #    예: 날짜 컬럼값이 '날짜' 인 행 → dropna/빈문자열 체크로는 못 잡음
     if DATE_COL in merged.columns:
-        merged[DATE_COL] = merged[DATE_COL].astype(str).str.strip()
-        today_mmdd  = datetime.now().strftime("%m/%d")   # 04/03  ← 실제 파일 형식
-        today_full  = datetime.now().strftime("%Y-%m-%d") # 2026-04-03
-        today_short = datetime.now().strftime("%Y%m%d")   # 20260403
-        merged = merged[
-            (merged[DATE_COL] == today_mmdd) |
-            merged[DATE_COL].str.startswith(today_full) |
-            merged[DATE_COL].str.startswith(today_short)
-        ]
+        before_hdr = len(merged)
+        merged = merged[merged[DATE_COL].astype(str).str.strip() != DATE_COL]
+        dropped_hdr = before_hdr - len(merged)
+        if dropped_hdr > 0:
+            log(f"헤더 중복 행 {dropped_hdr}건 제거 ('{DATE_COL}' 값이 컬럼명과 동일)")
+
+    # ② 핵심 컬럼(날짜·시간·차종)이 하나라도 비어 있는 행 제거
+    #    → CSV 하단 집계/요약 행(총건수 등)이 섞여 들어오는 것 방지
+    key_cols = [c for c in [DATE_COL, TIME_COL, MODEL_COL] if c in merged.columns]
+    if key_cols:
+        before = len(merged)
+        merged = merged.dropna(subset=key_cols, how='any')
+        # 빈 문자열('')도 제거
+        mask = (merged[key_cols].astype(str).eq('') | merged[key_cols].astype(str).eq('nan')).any(axis=1)
+        merged = merged[~mask]
+        dropped = before - len(merged)
+        if dropped > 0:
+            log(f"불완전 행 {dropped}건 제거 (날짜/시간/차종 누락)")
+
+    # 중복 행 제거 (동일 레코드가 2회 기록되는 경우 대비)
+    merged = merged.drop_duplicates()
 
     # 시간순 정렬
-    if TIME_COL in merged.columns:
+    if DATE_COL in merged.columns and TIME_COL in merged.columns:
         merged = merged.sort_values([DATE_COL, TIME_COL], ascending=True, na_position='last')
+
+    # 토크 평균 / 앵글 평균 컬럼 추가
+    torque_cols = [c for c in [Torque1_COL, Torque2_COL, Torque3_COL, Torque4_COL] if c in merged.columns]
+    angle_cols  = [c for c in [Angle1_COL,  Angle2_COL,  Angle3_COL,  Angle4_COL]  if c in merged.columns]
+
+    if torque_cols:
+        # 0은 미체결로 간주 → NaN 처리 후 유효값만 평균
+        merged['토크평균'] = (merged[torque_cols]
+                              .apply(pd.to_numeric, errors='coerce')
+                              .replace(0, pd.NA)
+                              .mean(axis=1)
+                              .round(2))
+    if angle_cols:
+        merged['앵글평균'] = (merged[angle_cols]
+                              .apply(pd.to_numeric, errors='coerce')
+                              .replace(0, pd.NA)
+                              .mean(axis=1)
+                              .round(2))
 
     return merged.reset_index(drop=True)
 
 
 def calc_stats(df):
-    """차종별 + 전체 통계 계산"""
+    """차종별 + 전체 통계 계산 (포트A/B 별도 카운트)"""
     if df.empty:
         return None
 
-    # 실제로 존재하는 결과 컬럼만 사용
     valid_cols = [c for c in RESULT_COLS if c in df.columns]
-    if not valid_cols:
-        return None
+    has_port   = Port_COL in df.columns
+
+    header = (['차종', '총수', '포트A', '포트B']
+              + [f'{c}_OK' for c in valid_cols]
+              + [f'{c}_NG' for c in valid_cols]
+              + ['불합격률(%)'])
 
     rows   = []
-    header = [MODEL_COL, '총수'] + [f'{c}_OK' for c in valid_cols] + [f'{c}_NG' for c in valid_cols] + ['불합격률(%)']
-
     models = sorted(df[MODEL_COL].dropna().unique()) if MODEL_COL in df.columns else ['전체']
 
     for model in models:
-        grp   = df[df[MODEL_COL] == model] if MODEL_COL in df.columns else df
-        total = len(grp)
+        grp     = df[df[MODEL_COL] == model] if MODEL_COL in df.columns else df
+        total   = len(grp)
+        port_a  = int((grp[Port_COL] == 'A').sum()) if has_port else ''
+        port_b  = int((grp[Port_COL] == 'B').sum()) if has_port else ''
         ok_counts = [int((grp[c] == 'OK').sum()) for c in valid_cols]
         ng_counts = [int((grp[c] == 'NG').sum()) for c in valid_cols]
-        # 불합격률: 합격여부 기준 (첫 번째 결과 컬럼)
         main_ng   = ng_counts[0] if ng_counts else 0
         rate      = round(main_ng / total * 100, 2) if total > 0 else 0
-        rows.append([model, total] + ok_counts + ng_counts + [rate])
+        rows.append([model, total, port_a, port_b] + ok_counts + ng_counts + [rate])
 
     # 전체합계
-    total_all = len(df)
-    ok_all    = [int((df[c] == 'OK').sum()) for c in valid_cols]
-    ng_all    = [int((df[c] == 'NG').sum()) for c in valid_cols]
-    rate_all  = round(ng_all[0] / total_all * 100, 2) if total_all > 0 and ng_all else 0
-    total_row = ['전체합계', total_all] + ok_all + ng_all + [rate_all]
+    total_all  = len(df)
+    port_a_all = int((df[Port_COL] == 'A').sum()) if has_port else ''
+    port_b_all = int((df[Port_COL] == 'B').sum()) if has_port else ''
+    ok_all     = [int((df[c] == 'OK').sum()) for c in valid_cols]
+    ng_all     = [int((df[c] == 'NG').sum()) for c in valid_cols]
+    rate_all   = round(ng_all[0] / total_all * 100, 2) if total_all > 0 and ng_all else 0
+    total_row  = ['전체합계', total_all, port_a_all, port_b_all] + ok_all + ng_all + [rate_all]
 
     return {'header': header, 'rows': rows, 'total_row': total_row, 'valid_cols': valid_cols}
 
@@ -281,11 +326,11 @@ def upload_summary(sheet, df, stats):
 
     if stats:
         # 헤더를 8칸으로 패딩
-        hdr = stats['header'] + [''] * max(0, 8 - len(stats['header']))
+        hdr = stats['header'] + [''] * max(0, 16 - len(stats['header']))
         out.append(hdr)
-        out.extend([r + [''] * max(0, 8 - len(r)) for r in stats['rows']])
+        out.extend([r + [''] * max(0, 16 - len(r)) for r in stats['rows']])
         out.append(S2)
-        total_r = stats['total_row'] + [''] * max(0, 8 - len(stats['total_row']))
+        total_r = stats['total_row'] + [''] * max(0, 16 - len(stats['total_row']))
         out.append(total_r)
     else:
         out.append(['데이터 없음', '', '', '', '', '', '', ''])
@@ -300,6 +345,57 @@ def upload_summary(sheet, df, stats):
         out.extend([r + [''] * max(0, 8 - len(r)) for r in hourly_rows])
     else:
         out.append(['데이터 없음', '', '', '', '', '', '', ''])
+
+    out.append(S1)
+
+    # ── 토크 / 앵글 평균 섹션 ──────────────────────────────
+    torque_cols = [c for c in [Torque1_COL, Torque2_COL, Torque3_COL, Torque4_COL] if c in df.columns]
+    angle_cols  = [c for c in [Angle1_COL,  Angle2_COL,  Angle3_COL,  Angle4_COL]  if c in df.columns]
+
+    def _row_avgs(grp, cols):
+        """cols 컬럼들의 평균 리스트 + 전체평균 반환
+        - 체결결과 NG 행 제외
+        - 값이 0인 셀 제외 (미체결로 간주)
+        """
+        # 체결결과 NG 행 제외
+        if '체결결과' in grp.columns:
+            grp = grp[grp['체결결과'] != 'NG']
+        avgs = [
+            round(pd.to_numeric(grp[c], errors='coerce').replace(0, pd.NA).mean(), 2)
+            for c in cols
+        ]
+        mean = round(sum(a for a in avgs if pd.notna(a)) / sum(1 for a in avgs if pd.notna(a)), 2) \
+               if any(pd.notna(a) for a in avgs) else ''
+        return avgs + [mean]
+
+    # 산출 대상: 전체 + SPECIAL_MODELS 중 실제 존재하는 차종
+    existing_models = df[MODEL_COL].dropna().unique().tolist() if MODEL_COL in df.columns else []
+    special_present = [m for m in SPECIAL_MODELS if m in existing_models]
+
+    out.append(['', '', '', '', '', '', '', '', '', '', ''])
+    out.append(['▶ 토크 / 앵글 평균', '', '', '', '', '', '', '', '', '', ''])
+    out.append(S2)
+
+    if not df.empty and (torque_cols or angle_cols):
+        # 헤더
+        t_hdr = ['토크1', '토크2', '토크3', '토크4', '토크평균'] if torque_cols else []
+        a_hdr = ['앵글1', '앵글2', '앵글3', '앵글4', '앵글평균'] if angle_cols else []
+        out.append(['차종'] + t_hdr + a_hdr)
+        out.append(S2)
+
+        # 전체 평균 행
+        t_vals = _row_avgs(df, torque_cols) if torque_cols else []
+        a_vals = _row_avgs(df, angle_cols)  if angle_cols  else []
+        out.append(['전체'] + t_vals + a_vals)
+
+        # SP3k_LH / JG1 별도 행
+        for model in special_present:
+            grp    = df[df[MODEL_COL] == model]
+            t_vals = _row_avgs(grp, torque_cols) if torque_cols else []
+            a_vals = _row_avgs(grp, angle_cols)  if angle_cols  else []
+            out.append([model] + t_vals + a_vals)
+    else:
+        out.append(['데이터 없음', '', '', '', '', '', '', '', '', '', ''])
 
     out.append(S1)
 

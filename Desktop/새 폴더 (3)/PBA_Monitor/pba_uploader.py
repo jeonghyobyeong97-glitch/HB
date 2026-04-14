@@ -22,10 +22,13 @@ CONFIG = {
     "인증파일"       : r"C:\MES\PBA_Monitor\credentials.json",
     "스프레드시트ID" : "1axBJEtCerGlZgJLVC7ADFuYlrhvEUSut93IwNBefpzU",
     "실행간격(초)"   : 300,
+    "알람_임계값(%)" : 3.0,   # 이 값 이상이면 알람 표시
 }
 # ──────────────────────────────────────────
 
 CHUNK_ROWS = 5000
+
+import re
 
 
 # ══════════════════════════════════════════
@@ -91,6 +94,9 @@ def read_today_data(file_list):
     for filepath in file_list:
         try:
             df = pd.read_csv(filepath, encoding='cp949')
+            # 차종 컬럼 없으면 파일명에서 자동 추출
+            if '차종' not in df.columns:
+                df['차종'] = extract_car_type(filepath)
             df_list.append(df)
             log(f"[읽기] {os.path.basename(filepath)} → {len(df)}행")
         except Exception as e:
@@ -135,6 +141,22 @@ def calc_stats(df):
     return result
 
 
+def calc_model_stats(df):
+    """차종별 통계 계산 (PASS/FAIL/불량률)"""
+    result_col = next((c for c in ['Result', 'RESULT', 'TOTAL_RESULT'] if c in df.columns), None)
+    if result_col is None or '차종' not in df.columns:
+        return []
+    rows = []
+    for model, grp in df.groupby('차종', sort=True):
+        total  = len(grp)
+        gcol   = grp[result_col].astype(str).str.strip().str.upper()
+        passes = int((gcol == 'PASS').sum())
+        fails  = int((gcol == 'FAIL').sum())
+        rate   = round(fails / total * 100, 2) if total > 0 else 0
+        rows.append([str(model), total, passes, fails, rate])
+    return rows
+
+
 # ══════════════════════════════════════════
 # Google Sheets 연결
 # ══════════════════════════════════════════
@@ -172,6 +194,16 @@ def col_to_letter(idx):
         idx, r = divmod(idx - 1, 26)
         result = chr(65 + r) + result
     return result
+
+
+def extract_car_type(filepath):
+    """파일명에서 차종 추출.
+    형식: {차종}_{YYYYMMDD}_{HHMMSS}_{???}.csv
+    예 : SP3k LHD_20260413_133930_0747.csv → 'SP3k LHD'
+    """
+    basename = os.path.basename(filepath)
+    match    = re.match(r'^(.+?)_\d{8}_', basename)
+    return match.group(1).strip() if match else '미분류'
 
 
 # ══════════════════════════════════════════
@@ -376,7 +408,10 @@ def upload_summary(sheet, df, stats):
         except: continue
     t_rate = round(t_fail / t_total * 100, 2) if t_total > 0 else 0
 
-    # ── 5. 시간대별 집계 (모든 설비 시트 통합) ──
+    # ── 5. 차종별 통계 계산 ──
+    model_rows = calc_model_stats(df)
+
+    # ── 6. 시간대별 집계 (모든 설비 시트 통합) ──
     log("[요약] 전체 설비 시간대별 합산 시작")
     result_col = stats['result_col'] if stats else 'Result'
     all_dfs = []
@@ -401,7 +436,7 @@ def upload_summary(sheet, df, stats):
     combined = pd.concat(all_dfs, ignore_index=True) if all_dfs else pd.DataFrame()
     hourly_rows = calc_hourly(combined, 'Result') if not combined.empty and 'Result' in combined.columns else []
 
-    # ── 6. 최종 시트 데이터 조립 (레이아웃 분리) ──
+    # ── 7. 최종 시트 데이터 조립 ──
     S1 = ['══════════════', '══════════', '══════', '══════', '══════════']
     S2 = ['──────────────', '──────────', '──────', '──────', '──────────']
     
@@ -429,10 +464,53 @@ def upload_summary(sheet, df, stats):
         out.extend(hourly_rows)
     else:
         out.append(['데이터 없음', '', '', '', ''])
-    
+
     out.append(S1)
 
-    # ── 7. 시트 쓰기 ──
+    # ── 차종별 현황 섹션 ──
+    out += [
+        ['', '', '', '', ''],
+        ['▶ 차종별 현황', '', '', '', ''],
+        ['차종', '총검사수', 'PASS', 'FAIL', '불량률(%)'],
+        S2,
+    ]
+    if model_rows:
+        out.extend(model_rows)
+    else:
+        out.append(['데이터 없음', '', '', '', ''])
+    out.append(S1)
+
+    # ── 알람 현황 섹션 ──
+    threshold = CONFIG.get('알람_임계값(%)', 3.0)
+    alarms = []
+    for row in sorted_rows:
+        try:
+            rate = float(str(row[4]).replace('%', ''))
+            if rate >= threshold:
+                alarms.append([row[0], f"{rate}%", '⚠ 설비 불량률 초과'])
+        except Exception:
+            pass
+    for row in model_rows:
+        try:
+            rate = float(row[4])
+            if rate >= threshold:
+                alarms.append([str(row[0]), f"{rate}%", '⚠ 차종 불량률 초과'])
+        except Exception:
+            pass
+
+    out += [
+        ['', '', '', '', ''],
+        [f'▶ 알람 현황  (임계값: {threshold}% 이상)', '', '', '', ''],
+        ['구분', '불량률', '상태', '', ''],
+        S2,
+    ]
+    if alarms:
+        out.extend([r + ['', ''] for r in alarms])
+    else:
+        out.append(['정상  (알람 없음)', '', '', '', ''])
+    out.append(S1)
+
+    # ── 8. 시트 쓰기 ──
     try:
         log(f"[요약] 시트 업데이트 실행 ({len(out)}행)")
         api_retry(ws.clear)
